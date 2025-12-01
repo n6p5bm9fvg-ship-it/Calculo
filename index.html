@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<title>Simulador: Masa con densidad dependiente de temperatura</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>
+  body { margin:0; font-family: Arial, sans-serif; background:#f4f6fb; color:#222; overflow: hidden; }
+  #ui { position: absolute; left: 10px; top: 10px; width: 300px; padding:12px;
+        background: rgba(255,255,255,0.95); border-radius:8px; box-shadow:0 4px 10px rgba(0,0,0,0.12); z-index: 10;}
+  label { display:block; margin-top:8px; font-size:13px; }
+  input[type=range], input[type=number] { width:100%; box-sizing: border-box; }
+  #mass { font-weight:700; margin-top:12px; padding: 5px; background: #eef; border-radius: 4px; }
+  #canvas { width:100vw; height:100vh; display:block; }
+  button { margin-top: 5px; cursor: pointer; }
+</style>
+</head>
+<body>
+<li><a href="formulas.html">FORMULARIO</a></li>
+<!-- Mapa de importación para cargar Three.js y Addons correctamente -->
+<script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+</script>
+
+<div id="ui">
+  <h3>Simulador: masa y densidad</h3>
+  <label>Radio (m) <input id="R" type="number" step="0.01" value="0.5"></label>
+  <label>Altura H (m) <input id="H" type="number" step="0.01" value="1.5"></label>
+  <label>ρ₀ (kg/m³) <input id="rho0" type="number" step="1" value="7800"></label>
+  <label>α (1/°C) <input id="alpha" type="number" step="0.00001" value="0.0001"></label>
+  <label>ΔT (°C) (temp cima - base) <input id="dT" type="number" step="0.1" value="100"></label>
+  <label>Segmentos visuales <input id="segments" type="number" min="4" max="200" value="80"></label>
+
+  <div id="mass">Calculando...</div>
+  <div style="margin-top:8px;">
+    <button id="update">Actualizar</button>
+    <!-- CAMBIO: Botón cambiado de "Reset" a "Inicio" -->
+    <button id="reset">Inicio</button>
+  </div>
+  <p style="margin:6px 0 0 0; font-size:11px; color:#555;">
+    Modelo: $\rho(z)=\rho_0(1-\alpha \Delta T \frac{z}{H})$<br>
+    Masa $m = A \rho_0 H (1 - \frac{1}{2}\alpha \Delta T)$
+  </p>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<!-- Script principal como Módulo -->
+<script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+  const canvas = document.getElementById('canvas');
+  const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xf0f4fb);
+
+  const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 100);
+  camera.position.set(3, 2.5, 4);
+
+  // Controles de cámara
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, 0.75, 0);
+  controls.enableDamping = true; 
+  controls.update();
+
+  // Luces
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.9);
+  scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+  dir.position.set(3, 10, 5);
+  scene.add(dir);
+
+  // Suelo
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(10,10), new THREE.MeshPhongMaterial({color:0xeceff6, depthWrite: false}));
+  ground.rotation.x = -Math.PI/2;
+  ground.position.y = 0;
+  scene.add(ground);
+
+  // Grid helper para referencia
+  const grid = new THREE.GridHelper(10, 20, 0xccccee, 0xeceff6);
+  scene.add(grid);
+
+  let cylinderMesh = null;
+
+  // Utilidad: mapa de color (Azul=Denso, Rojo=Menos denso por calor)
+  function densityToColor(t) {
+    // t va de 0 a 1. 
+    // Usamos HSL: Azul ~ 0.6, Rojo ~ 0.0
+    const h = 0.6 * (1 - t); 
+    const color = new THREE.Color();
+    color.setHSL(h, 0.8, 0.5);
+    return color;
+  }
+
+  function buildCylinder(R, H, rho0, alpha, dT, segments) {
+    if (cylinderMesh) {
+      scene.remove(cylinderMesh);
+      cylinderMesh.geometry.dispose();
+      cylinderMesh.material.dispose();
+      cylinderMesh = null;
+    }
+
+    const radialSeg = 32;
+    const geom = new THREE.CylinderGeometry(R, R, H, radialSeg, segments, false);
+    
+    const pos = geom.attributes.position;
+    const count = pos.count;
+    const colors = [];
+
+    // Calcular densidades min y max para normalizar el color
+    const rhoBase = rho0;
+    const rhoTop = rho0 * (1 - alpha * dT);
+    
+    const minRho = Math.min(rhoBase, rhoTop);
+    const maxRho = Math.max(rhoBase, rhoTop);
+    const range = maxRho - minRho;
+
+    for (let i = 0; i < count; i++) {
+      const y = pos.getY(i); 
+      const heightFromBase = y + H/2; 
+      
+      const rho = rho0 * (1 - alpha * dT * (heightFromBase / H));
+
+      // Color mapping
+      let t = 0;
+      if (range > 1e-9) {
+        // t=0 (cima/rojo/menos denso), t=1 (base/azul/más denso)
+        t = (rho - minRho) / range; 
+      }
+      
+      const col = densityToColor(t); 
+      colors.push(col.r, col.g, col.b);
+    }
+
+    geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+
+    const mat = new THREE.MeshPhongMaterial({ 
+      vertexColors: true, 
+      shininess: 60, 
+      side: THREE.DoubleSide
+    });
+    
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.y = H/2; 
+    scene.add(mesh);
+    cylinderMesh = mesh;
+  }
+
+  // UI Referencias
+  const elR = document.getElementById('R'), elH = document.getElementById('H'),
+        elRho0 = document.getElementById('rho0'), elAlpha = document.getElementById('alpha'),
+        elDT = document.getElementById('dT'), elSeg = document.getElementById('segments'),
+        btn = document.getElementById('update'), btnReset = document.getElementById('reset'),
+        elMass = document.getElementById('mass');
+
+  function computeMass(R, H, rho0, alpha, dT) {
+    const A = Math.PI * R * R;
+    const factor = 1 - 0.5 * alpha * dT;
+    const m = A * rho0 * H * factor;
+    return m;
+  }
+
+  function update() {
+    const R = parseFloat(elR.value);
+    const H = parseFloat(elH.value);
+    const rho0 = parseFloat(elRho0.value);
+    const alpha = parseFloat(elAlpha.value);
+    const dT = parseFloat(elDT.value);
+    const segments = Math.max(4, Math.min(400, parseInt(elSeg.value)));
+
+    if (H <= 0 || R <= 0) {
+      // Usamos console.error/log en lugar de alert
+      console.error('R y H deben ser > 0.');
+      return;
+    }
+
+    const m = computeMass(R, H, rho0, alpha, dT);
+    const Area = Math.PI * R * R;
+
+    elMass.textContent = `Masa total: ${m.toFixed(3)} kg`;
+    elMass.innerHTML += `<br><span style="font-weight:normal; font-size:12px">Área base: ${Area.toFixed(3)} m²</span>`;
+    
+    if (1 - alpha*dT < 0) {
+       elMass.innerHTML += `<br><span style="color:red; font-size:11px">⚠️ Densidad negativa en la cima (física imposible)</span>`;
+    }
+
+    buildCylinder(R, H, rho0, alpha, dT, segments);
+    render();
+  }
+
+  // Event Listeners
+  btn.addEventListener('click', update);
+  btnReset.addEventListener('click', () => {
+    // La funcionalidad sigue siendo restablecer los valores predeterminados
+    elR.value = 0.5; elH.value = 1.5; elRho0.value = 7800; elAlpha.value = 0.0001; elDT.value = 100; elSeg.value = 80;
+    update();
+  });
+
+  // Init
+  update();
+
+  function render() {
+    renderer.render(scene, camera);
+  }
+
+  function animate() {
+    requestAnimationFrame(animate);
+    controls.update(); 
+    render();
+  }
+  animate();
+
+  window.addEventListener('resize', () => {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+  });
+
+</script>
+</body>
+</html>
